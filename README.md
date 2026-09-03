@@ -3,6 +3,8 @@
 A tiny macOS menu-bar app that forces you to take a break every hour — by dropping a
 **gravitationally-lensing black hole** on your screen.
 
+![BreakTime lensing its own GitHub page](screenshot.png)
+
 - Tracks real keyboard/mouse activity (hardware events only — `caffeinate` and synthetic
   input don't count). After **1 hour** of use without a **3-minute** pause, a black hole appears.
 - The black hole drifts around the screen and **warps the desktop behind it** with a real-time

@@ -322,6 +322,14 @@ fragment float4 bh_fragment(VOut in [[stage_in]],
     alpha = mix(alpha, u.horizonAlpha,                   inside);
     return float4(rgb, alpha);
 }
+
+// Plain copy of the desktop texture — used as the base layer of screenshots.
+fragment float4 bh_copy(VOut in [[stage_in]],
+                        constant Uniforms& u [[buffer(0)]],
+                        texture2d<float> screen [[texture(0)]]) {
+    constexpr sampler smp(filter::linear, address::clamp_to_edge);
+    return float4(screen.sample(smp, in.pos.xy / u.viewSize).rgb, 1.0);
+}
 """
 
 struct Uniforms {
@@ -442,6 +450,7 @@ final class BlackHole: NSObject, MTKViewDelegate {
     private let device: MTLDevice
     private let queue: MTLCommandQueue
     private var pipeline: MTLRenderPipelineState!
+    private var copyPipeline: MTLRenderPipelineState!
     private let blank: MTLTexture
     private let source: ScreenSource
 
@@ -497,6 +506,8 @@ final class BlackHole: NSObject, MTKViewDelegate {
             ca.sourceRGBBlendFactor = .one;                   ca.sourceAlphaBlendFactor = .one
             ca.destinationRGBBlendFactor = .oneMinusSourceAlpha; ca.destinationAlphaBlendFactor = .oneMinusSourceAlpha
             pipeline = try device.makeRenderPipelineState(descriptor: pd)
+            pd.fragmentFunction = lib.makeFunction(name: "bh_copy")
+            copyPipeline = try device.makeRenderPipelineState(descriptor: pd)
         } catch {
             NSLog("BreakTime: shader compile failed: %@", "\(error)")
             return nil
@@ -670,20 +681,7 @@ final class BlackHole: NSObject, MTKViewDelegate {
 
         startCaptureIfWanted()                       // lens may have been turned on mid-break
         let tex = Config.lensEnabled ? source.texture : nil
-        var u = Uniforms(
-            center:     SIMD2(Float(pos.x * scale), Float(pos.y * scale)),
-            viewSize:   SIMD2(Float(view.drawableSize.width), Float(view.drawableSize.height)),
-            horizon:    Float(shownHorizon * scale),
-            lensRadius: Float(lensRadius * scale),
-            time:       Float(now - t0),
-            flash:      Float(flash),
-            horizonAlpha: Config.horizonAlpha,
-            hasTexture: tex == nil ? 0 : 1,
-            lensStrength: Config.lensStrength * Float(presence),
-            ring:       Config.ringBrightness * Float(presence),
-            twist:      Config.twist,
-            glow:       Config.glow * Float(presence)
-        )
+        var u = makeUniforms(now: now, viewSize: view.drawableSize, hasTexture: tex != nil)
         enc.setRenderPipelineState(pipeline)
         enc.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
         enc.setFragmentTexture(tex ?? blank, index: 0)
@@ -691,6 +689,124 @@ final class BlackHole: NSObject, MTKViewDelegate {
         enc.endEncoding()
         cmd.present(drawable)
         cmd.commit()
+    }
+
+    private func makeUniforms(now: CFTimeInterval, viewSize: CGSize, hasTexture: Bool) -> Uniforms {
+        Uniforms(
+            center:     SIMD2(Float(pos.x * scale), Float(pos.y * scale)),
+            viewSize:   SIMD2(Float(viewSize.width), Float(viewSize.height)),
+            horizon:    Float(shownHorizon * scale),
+            lensRadius: Float(lensRadius * scale),
+            time:       Float(now - t0),
+            flash:      Float(flash),
+            horizonAlpha: Config.horizonAlpha,
+            hasTexture: hasTexture ? 1 : 0,
+            lensStrength: Config.lensStrength * Float(presence),
+            ring:       Config.ringBrightness * Float(presence),
+            twist:      Config.twist,
+            glow:       Config.glow * Float(presence)
+        )
+    }
+
+    // MARK: Screenshot
+
+    /// The overlay is excluded from system screen capture (to avoid lens feedback), so the
+    /// system screenshot tool can't see it. This composites desktop + black hole + countdown
+    /// ourselves. Saves a PNG to the Desktop and puts it on the clipboard.
+    func saveScreenshot(attempt: Int = 0) {
+        guard !ended else { return }
+        guard let tex = source.texture else {
+            // Lens off → the stream isn't running. Start it just for this and retry shortly.
+            if !source.started, displayID != 0 { source.start(displayID: displayID, pixelSize: pixelSize) }
+            if attempt < 20 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                    self?.saveScreenshot(attempt: attempt + 1)
+                }
+            } else {
+                NSLog("BreakTime: screenshot failed — no desktop frame (Screen Recording permission?)")
+            }
+            return
+        }
+        guard let image = composite(desktop: tex) else { return }
+
+        let fmt = DateFormatter(); fmt.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
+        let name = "BreakTime \(fmt.string(from: Date())).png"
+        let fm = FileManager.default
+        let desktop = fm.urls(for: .desktopDirectory, in: .userDomainMask)[0]
+        let fallback = fm.urls(for: .picturesDirectory, in: .userDomainMask)[0].appendingPathComponent("BreakTime")
+
+        func write(to dir: URL) -> URL? {
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let url = dir.appendingPathComponent(name)
+            guard let dest = CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil) else { return nil }
+            CGImageDestinationAddImage(dest, image, nil)
+            return CGImageDestinationFinalize(dest) && fm.fileExists(atPath: url.path) ? url : nil
+        }
+
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.writeObjects([NSImage(cgImage: image, size: .zero)])
+
+        // Desktop needs a per-app "Files and Folders" grant; fall back if it's refused.
+        guard let url = write(to: desktop) ?? write(to: fallback) else {
+            NSLog("BreakTime: screenshot could not be written to Desktop or Pictures; it is on the clipboard")
+            return
+        }
+        NSLog("BreakTime: screenshot saved to %@", url.path)
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    private func composite(desktop tex: MTLTexture) -> CGImage? {
+        let w = tex.width, h = tex.height
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
+        desc.usage = [.renderTarget]
+        desc.storageMode = .private
+        guard let target = device.makeTexture(descriptor: desc),
+              let buffer = device.makeBuffer(length: w * h * 4, options: .storageModeShared),
+              let cmd = queue.makeCommandBuffer() else { return nil }
+
+        let rpd = MTLRenderPassDescriptor()
+        rpd.colorAttachments[0].texture = target
+        rpd.colorAttachments[0].loadAction = .clear
+        rpd.colorAttachments[0].storeAction = .store
+        rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return nil }
+
+        var u = makeUniforms(now: CACurrentMediaTime(), viewSize: CGSize(width: w, height: h), hasTexture: true)
+        enc.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
+        enc.setFragmentTexture(tex, index: 0)
+        enc.setRenderPipelineState(copyPipeline)          // desktop
+        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        enc.setRenderPipelineState(pipeline)              // black hole over it
+        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        enc.endEncoding()
+
+        guard let blit = cmd.makeBlitCommandEncoder() else { return nil }
+        blit.copy(from: target, sourceSlice: 0, sourceLevel: 0,
+                  sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0), sourceSize: MTLSize(width: w, height: h, depth: 1),
+                  to: buffer, destinationOffset: 0, destinationBytesPerRow: w * 4, destinationBytesPerImage: w * h * 4)
+        blit.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+
+        // Wrap the pixels in a CGContext and draw the countdown on top.
+        let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+        guard let ctx = CGContext(data: buffer.contents(), width: w, height: h, bitsPerComponent: 8,
+                                  bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: info.rawValue)
+        else { return nil }
+
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+        let text = NSAttributedString(string: label.stringValue, attributes: [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: max(1, shownHorizon * 0.62 * scale), weight: .medium),
+            .foregroundColor: NSColor.white.withAlphaComponent(0.92 * presence),
+        ])
+        let size = text.size()
+        let center = CGPoint(x: pos.x * scale, y: (screenSize.height - pos.y) * scale)   // bottom-left origin
+        text.draw(at: CGPoint(x: center.x - size.width / 2, y: center.y - size.height / 2))
+        NSGraphicsContext.restoreGraphicsState()
+
+        return ctx.makeImage()
     }
 }
 
@@ -735,8 +851,11 @@ func makeStatusGlyph() -> NSImage {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var startWithBreak = false
 
+    var autoScreenshot = false                 // --shot: save one 15 s after the break starts
+
     private var statusItem: NSStatusItem!
     private var dismissItem: NSMenuItem!
+    private var screenshotItem: NSMenuItem!
     private var loginItem: NSMenuItem!
     private var lensItem: NSMenuItem!
     private var distortionItems: [NSMenuItem] = []
@@ -765,6 +884,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let menu = NSMenu()
         dismissItem = menu.addItem(withTitle: "Dismiss black hole", action: #selector(dismissHole), keyEquivalent: "")
+        screenshotItem = menu.addItem(withTitle: "Screenshot to Desktop", action: #selector(screenshot), keyEquivalent: "")
         menu.addItem(withTitle: "Force break now", action: #selector(forceBreak), keyEquivalent: "")
         menu.addItem(withTitle: "Reset timer",     action: #selector(resetTimer), keyEquivalent: "")
         menu.addItem(.separator())
@@ -882,6 +1002,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             statusItem.button?.title = " \(Int(ceil(left / 60)))m"
         }
         dismissItem.isEnabled = hole != nil
+        screenshotItem.isEnabled = hole != nil
         loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
         let strength = Settings.shared.v.lensStrength
         for item in distortionItems {
@@ -917,8 +1038,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         hole?.show()
         refreshMenu()
+        if autoScreenshot {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in self?.hole?.saveScreenshot() }
+        }
     }
 
+    @objc private func screenshot()  { hole?.saveScreenshot() }
     @objc private func dismissHole() { hole?.dismiss() }
     @objc private func forceBreak()  { startBreak() }
     @objc private func resetTimer()  { activeSeconds = 0; saveState(); refreshMenu() }
@@ -930,6 +1055,7 @@ if test { Config.enableTestMode() }
 let app = NSApplication.shared
 let delegate = AppDelegate()
 delegate.startWithBreak = test
+delegate.autoScreenshot = CommandLine.arguments.contains("--shot")
 app.delegate = delegate
 app.setActivationPolicy(.accessory)   // menu-bar only
 app.run()
