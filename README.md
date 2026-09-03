@@ -49,11 +49,20 @@ on every build. If you plan to hack on it, create a local signing certificate on
 | Distortion | Off / Subtle / Medium / Strong — applies live |
 | Start at login | Toggle the login item |
 
-## Tuning
+## Settings
 
-All knobs are in the `Config` enum at the top of `BreakTime.swift`: work/break durations,
-horizon size range, growth/shrink rates, lens size, motion periods. `open BreakTime.app --args --test`
-runs with short durations (10 s work, 25 s break) and triggers a break at launch.
+**Settings…** (⌘,) in the menu opens a window where every option has a slider and a numeric
+field for precise values. Changes apply immediately, even to a black hole already on screen,
+and are saved. Sections:
+
+- **Schedule** — work before a break, break length, idle-reset threshold, the window in which
+  input counts as working, clicks to destroy.
+- **Size** — start / min / max radius, grow rate while working, shrink rate while resting, easing.
+- **Lens** — distortion strength (0 turns capture off), lens size, twist, photon ring, glow, horizon opacity.
+- **Motion** — speed and how much of the screen it roams.
+
+`open BreakTime.app --args --test` runs with short durations (10 s work, 25 s break), triggers a
+break at launch, and doesn't save settings changes.
 
 ## How it works
 

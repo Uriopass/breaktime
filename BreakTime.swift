@@ -5,37 +5,120 @@
 //            → transparent full-screen overlay window that only captures clicks on the horizon.
 
 import Cocoa
+import Combine
 import Metal
 import MetalKit
 import ScreenCaptureKit
 import ServiceManagement
+import SwiftUI
 
-// MARK: - Config
+// MARK: - Settings (persisted, editable live from the Settings window)
 
+struct Values: Codable, Equatable {
+    // Schedule
+    var workMinutes        = 60.0   // active time before a break is forced
+    var breakMinutes       = 3.0    // break length — ends on its own, input or not
+    var idleResetMinutes   = 3.0    // idle this long at any time resets the work timer
+    var recentInputSeconds = 60.0   // input within this window counts as "working"
+    var clicksToDestroy    = 5.0
+    // Size (event-horizon radius, points)
+    var horizonStart   = 24.0
+    var horizonMin     = 16.0
+    var horizonMax     = 88.0
+    var growPerSecond  = 0.7        // while you keep using input
+    var shrinkPerSecond = 3.0       // while you rest
+    var sizeEasing     = 4.0        // rad/s of the critically damped size spring
+    // Lens
+    var lensMultiplier = 4.2        // lens radius = horizon × this
+    var lensStrength   = 1.4        // Einstein radius / horizon; 0 = off (no screen capture)
+    var horizonAlpha   = 0.88
+    var ringBrightness = 0.35
+    var twist          = 0.17
+    var glow           = 0.08
+    // Motion
+    var motionSpeed = 1.0
+    var roamRange   = 1.0           // fraction of the available screen the path uses
+
+    init() {}
+
+    /// Tolerant decoding: any key missing from an older saved version keeps its default.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = Values()
+        func get(_ k: CodingKeys, _ def: Double) -> Double { (try? c.decode(Double.self, forKey: k)) ?? def }
+        workMinutes        = get(.workMinutes, d.workMinutes)
+        breakMinutes       = get(.breakMinutes, d.breakMinutes)
+        idleResetMinutes   = get(.idleResetMinutes, d.idleResetMinutes)
+        recentInputSeconds = get(.recentInputSeconds, d.recentInputSeconds)
+        clicksToDestroy    = get(.clicksToDestroy, d.clicksToDestroy)
+        horizonStart       = get(.horizonStart, d.horizonStart)
+        horizonMin         = get(.horizonMin, d.horizonMin)
+        horizonMax         = get(.horizonMax, d.horizonMax)
+        growPerSecond      = get(.growPerSecond, d.growPerSecond)
+        shrinkPerSecond    = get(.shrinkPerSecond, d.shrinkPerSecond)
+        sizeEasing         = get(.sizeEasing, d.sizeEasing)
+        lensMultiplier     = get(.lensMultiplier, d.lensMultiplier)
+        lensStrength       = get(.lensStrength, d.lensStrength)
+        horizonAlpha       = get(.horizonAlpha, d.horizonAlpha)
+        ringBrightness     = get(.ringBrightness, d.ringBrightness)
+        twist              = get(.twist, d.twist)
+        glow               = get(.glow, d.glow)
+        motionSpeed        = get(.motionSpeed, d.motionSpeed)
+        roamRange          = get(.roamRange, d.roamRange)
+    }
+}
+
+final class Settings: ObservableObject {
+    static let shared = Settings()
+    private static let key = "settings"
+
+    @Published var v: Values { didSet { if !transient { save() } } }
+    /// Test mode edits values in memory only.
+    var transient = false
+
+    private init() {
+        if let data = UserDefaults.standard.data(forKey: Settings.key),
+           let decoded = try? JSONDecoder().decode(Values.self, from: data) {
+            v = decoded
+        } else {
+            v = Values()
+        }
+    }
+
+    private func save() {
+        if let data = try? JSONEncoder().encode(v) { UserDefaults.standard.set(data, forKey: Settings.key) }
+    }
+
+    func resetToDefaults() { v = Values() }
+}
+
+/// Typed, unit-converted view of the current settings for the rest of the app.
 enum Config {
-    // Work / break schedule
-    static var workDuration:  TimeInterval = 60 * 60   // active time before a break is forced
-    static var breakDuration: TimeInterval = 3 * 60    // break length — ends on its own, input or not
-    static let recentInputWindow: TimeInterval = 60    // "used mouse/kb in the last minute"
-    static let naturalBreak: TimeInterval = 3 * 60     // idle this long at any time resets the work timer
-    static let clicksToDestroy = 5
+    private static var s: Values { Settings.shared.v }
 
-    // Black hole size (event-horizon radius, in points)
-    static let horizonStart: CGFloat = 24
-    static let horizonMin:   CGFloat = 16
-    static let horizonMax:   CGFloat = 88
-    static var growPerSecond:   CGFloat = 0.7          // while you keep using input (~90 s of use to max out)
-    static var shrinkPerSecond: CGFloat = 3.0          // while you rest (recovers much faster)
-    static let radiusSpring: CGFloat = 4.0             // rad/s — eases size changes (critically damped)
-    static let lensMultiplier: CGFloat = 4.2           // lens radius = horizon × this
-    static let horizonAlpha: Float = 0.88              // slightly see-through
+    static var workDuration: TimeInterval     { s.workMinutes * 60 }
+    static var breakDuration: TimeInterval    { s.breakMinutes * 60 }
+    static var naturalBreak: TimeInterval     { s.idleResetMinutes * 60 }
+    static var recentInputWindow: TimeInterval { s.recentInputSeconds }
+    static var clicksToDestroy: Int           { max(1, Int(s.clicksToDestroy.rounded())) }
 
-    // Distortion knob (status-bar menu). Level 0 = off: no screen capture at all.
-    static let distortionNames = ["Off", "Subtle", "Medium", "Strong"]
-    static let distortionStrengths: [Float] = [0, 0.9, 1.4, 1.9]   // Einstein radius / horizon
-    static var distortionLevel = 2
-    static var lensEnabled: Bool { distortionLevel > 0 }
-    static var lensStrength: Float { distortionStrengths[distortionLevel] }
+    static var horizonMin: CGFloat   { min(s.horizonMin, s.horizonMax) }
+    static var horizonMax: CGFloat   { max(s.horizonMin, s.horizonMax) }
+    static var horizonStart: CGFloat { min(max(s.horizonStart, horizonMin), horizonMax) }
+    static var growPerSecond: CGFloat   { s.growPerSecond }
+    static var shrinkPerSecond: CGFloat { s.shrinkPerSecond }
+    static var radiusSpring: CGFloat    { s.sizeEasing }
+
+    static var lensMultiplier: CGFloat { s.lensMultiplier }
+    static var lensStrength: Float     { Float(s.lensStrength) }
+    static var lensEnabled: Bool       { s.lensStrength > 0.001 }
+    static var horizonAlpha: Float     { Float(s.horizonAlpha) }
+    static var ringBrightness: Float   { Float(s.ringBrightness) }
+    static var twist: Float            { Float(s.twist) }
+    static var glow: Float             { Float(s.glow) }
+
+    static var motionSpeed: CGFloat { s.motionSpeed }
+    static var roamRange: CGFloat   { s.roamRange }
 
     // Motion: position is a sum of sinusoids → C∞ and bounded by construction.
     // Periods in seconds; incommensurate so the path never repeats. Weights sum to 1.
@@ -43,11 +126,105 @@ enum Config {
     static let periodsY: [CGFloat] = [ 97, 41, 23]
     static let weights:  [CGFloat] = [0.55, 0.30, 0.15]
 
+    // Quick presets in the status-bar menu; they just set `lensStrength`.
+    static let distortionPresets: [(name: String, strength: Double)] =
+        [("Off", 0), ("Subtle", 0.9), ("Medium", 1.4), ("Strong", 1.9)]
+
     static func enableTestMode() {
-        workDuration    = 10
-        breakDuration   = 25
-        growPerSecond   = 4
-        shrinkPerSecond = 8
+        let st = Settings.shared
+        st.transient = true
+        st.v.workMinutes     = 10.0 / 60
+        st.v.breakMinutes    = 25.0 / 60
+        st.v.growPerSecond   = 4
+        st.v.shrinkPerSecond = 8
+    }
+}
+
+// MARK: - Settings window
+
+/// One option: label, slider, and a numeric field for precise entry.
+struct Knob: View {
+    let title: String
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    let step: Double
+    let unit: String
+    var decimals = 2
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text(title).frame(width: 200, alignment: .leading)
+            Slider(value: $value, in: range, step: step)
+            TextField("", value: $value, format: .number.precision(.fractionLength(0...decimals)))
+                .textFieldStyle(.roundedBorder)
+                .multilineTextAlignment(.trailing)
+                .frame(width: 72)
+            Text(unit).foregroundColor(.secondary).frame(width: 34, alignment: .leading)
+        }
+        .onChange(of: value) { v in
+            let clamped = min(max(v, range.lowerBound), range.upperBound)
+            if clamped != v { value = clamped }
+        }
+    }
+}
+
+struct SettingsView: View {
+    @ObservedObject var s = Settings.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if s.transient {
+                Text("Test mode — changes apply now but are not saved.").foregroundColor(.orange)
+            }
+
+            GroupBox(label: Text("Schedule").bold()) {
+                VStack(spacing: 6) {
+                    Knob(title: "Work before a break", value: $s.v.workMinutes, range: 1...240, step: 1, unit: "min", decimals: 1)
+                    Knob(title: "Break length", value: $s.v.breakMinutes, range: 0.1...30, step: 0.25, unit: "min")
+                    Knob(title: "Idle resets the timer after", value: $s.v.idleResetMinutes, range: 0.1...30, step: 0.25, unit: "min")
+                    Knob(title: "Input counts as working within", value: $s.v.recentInputSeconds, range: 1...300, step: 1, unit: "s", decimals: 0)
+                    Knob(title: "Clicks to destroy", value: $s.v.clicksToDestroy, range: 1...30, step: 1, unit: "", decimals: 0)
+                }.padding(6)
+            }
+
+            GroupBox(label: Text("Size").bold()) {
+                VStack(spacing: 6) {
+                    Knob(title: "Start radius", value: $s.v.horizonStart, range: 4...300, step: 1, unit: "px", decimals: 1)
+                    Knob(title: "Minimum radius", value: $s.v.horizonMin, range: 4...300, step: 1, unit: "px", decimals: 1)
+                    Knob(title: "Maximum radius", value: $s.v.horizonMax, range: 4...400, step: 1, unit: "px", decimals: 1)
+                    Knob(title: "Grow while working", value: $s.v.growPerSecond, range: 0...20, step: 0.1, unit: "px/s")
+                    Knob(title: "Shrink while resting", value: $s.v.shrinkPerSecond, range: 0...30, step: 0.1, unit: "px/s")
+                    Knob(title: "Size easing", value: $s.v.sizeEasing, range: 0.5...20, step: 0.1, unit: "1/s")
+                }.padding(6)
+            }
+
+            GroupBox(label: Text("Lens").bold()) {
+                VStack(spacing: 6) {
+                    Knob(title: "Distortion strength (0 = off)", value: $s.v.lensStrength, range: 0...4, step: 0.05, unit: "")
+                    Knob(title: "Lens size", value: $s.v.lensMultiplier, range: 1.2...10, step: 0.1, unit: "× r")
+                    Knob(title: "Twist", value: $s.v.twist, range: 0...1, step: 0.01, unit: "")
+                    Knob(title: "Photon ring", value: $s.v.ringBrightness, range: 0...2, step: 0.01, unit: "")
+                    Knob(title: "Glow", value: $s.v.glow, range: 0...1, step: 0.01, unit: "")
+                    Knob(title: "Horizon opacity", value: $s.v.horizonAlpha, range: 0...1, step: 0.01, unit: "")
+                }.padding(6)
+            }
+
+            GroupBox(label: Text("Motion").bold()) {
+                VStack(spacing: 6) {
+                    Knob(title: "Speed", value: $s.v.motionSpeed, range: 0...5, step: 0.05, unit: "×")
+                    Knob(title: "Roam range", value: $s.v.roamRange, range: 0...1, step: 0.01, unit: "")
+                }.padding(6)
+            }
+
+            HStack {
+                Text("Changes apply immediately, including to a black hole that's already on screen.")
+                    .font(.caption).foregroundColor(.secondary)
+                Spacer()
+                Button("Reset to defaults") { s.resetToDefaults() }
+            }
+        }
+        .padding(20)
+        .frame(width: 600)
     }
 }
 
@@ -83,6 +260,9 @@ struct Uniforms {
     float  horizonAlpha;
     float  hasTexture;   // 0 or 1
     float  lensStrength; // Einstein radius as a multiple of the horizon
+    float  ring;
+    float  twist;
+    float  glow;
 };
 
 struct VOut { float4 pos [[position]]; };
@@ -111,22 +291,21 @@ fragment float4 bh_fragment(VOut in [[stage_in]],
     float rE = rs * u.lensStrength;
     float rSrc = mix(r, r - (rE * rE) / max(r, 0.5), edge);
 
-    // Gentle frame-dragging twist, breathing slowly; scales with the lens strength.
+    // Frame-dragging twist, breathing slowly; scales with the lens strength.
     float ang = atan2(d.y, d.x);
-    ang += 0.17 * u.lensStrength * edge * (rs * rs) / (r * r + 1.0) * (1.0 + 0.25 * sin(u.time * 0.9));
+    ang += u.twist * u.lensStrength * edge * (rs * rs) / (r * r + 1.0) * (1.0 + 0.25 * sin(u.time * 0.9));
 
     float2 src = u.center + float2(cos(ang), sin(ang)) * rSrc;
     float3 sampled = screen.sample(smp, src / u.viewSize).rgb;
 
-    // Slight darkening at the rim, a thin faint photon ring, almost no glow —
-    // the warped desktop should dominate.
+    // Slight darkening at the rim, a thin photon ring, a little glow.
     float t    = max(r - rs, 0.0) / rs;
     float dark = smoothstep(0.0, 0.35, t);
     float ring = exp(-pow((r - rs * 1.15) / (rs * 0.06), 2.0))
                * (0.75 + 0.35 * sin(ang - u.time * 0.8));      // Doppler-ish asymmetry
-    float glow = exp(-t * 3.0) * 0.08;
+    float glow = exp(-t * 3.0) * u.glow;
     float3 warm = float3(1.0, 0.62, 0.30);
-    float3 add  = warm * (ring * 0.35 + glow) * edge;
+    float3 add  = warm * (ring * u.ring + glow) * edge;
 
     float aTex  = u.hasTexture * smoothstep(R, R * 0.9, r);
     float3 rgb  = sampled * dark * aTex + add;                 // premultiplied
@@ -150,6 +329,9 @@ struct Uniforms {
     var horizonAlpha: Float
     var hasTexture: Float
     var lensStrength: Float
+    var ring: Float
+    var twist: Float
+    var glow: Float
 }
 
 // MARK: - Live screen capture
@@ -182,12 +364,22 @@ final class ScreenSource: NSObject, SCStreamOutput {
         started = true
         Task {
             do {
-                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                // Our overlay must be excluded or the lens feeds back on itself. Right after
+                // launch the window server may not list us yet, so poll briefly until it does.
+                var content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+                var me = content.applications.filter { $0.processID == getpid() }
+                var tries = 0
+                while me.isEmpty && tries < 30 {
+                    try await Task.sleep(nanoseconds: 100_000_000)
+                    content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+                    me = content.applications.filter { $0.processID == getpid() }
+                    tries += 1
+                }
                 guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
                     throw NSError(domain: "BreakTime", code: 1,
                                   userInfo: [NSLocalizedDescriptionKey: "display not found"])
                 }
-                let me = content.applications.filter { $0.processID == getpid() }
+                if me.isEmpty { NSLog("BreakTime: could not find own app in shareable content; relying on sharingType=.none") }
                 let filter = SCContentFilter(display: display, excludingApplications: me, exceptingWindows: [])
 
                 let cfg = SCStreamConfiguration()
@@ -254,8 +446,9 @@ final class BlackHole: NSObject, MTKViewDelegate {
     private var pos = CGPoint.zero
     // Phases of 0 or π so the path starts exactly at the screen center.
     private let phases: [CGFloat] = (0..<6).map { _ in Bool.random() ? 0 : .pi }
-    private var horizon = Config.horizonStart          // displayed (eased)
-    private var horizonTarget = Config.horizonStart    // driven by input
+    private var motionTime: CGFloat = 0                 // advances at `motionSpeed` × real time
+    private var horizon = Config.horizonStart           // displayed (eased)
+    private var horizonTarget = Config.horizonStart     // driven by input
     private var horizonVel: CGFloat = 0
     private var flash: CGFloat = 0
     private var label: NSTextField!
@@ -324,6 +517,7 @@ final class BlackHole: NSObject, MTKViewDelegate {
         window.hasShadow = false
         window.ignoresMouseEvents = true
         window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
+        window.sharingType = .none          // never part of any screen capture → no lens feedback
 
         view = HoleView(frame: NSRect(origin: .zero, size: frame.size), device: device)
         view.colorPixelFormat = .bgra8Unorm
@@ -382,7 +576,7 @@ final class BlackHole: NSObject, MTKViewDelegate {
 
     // MARK: Simulation
 
-    private func step(_ dt: CGFloat, t: CGFloat) {
+    private func step(_ dt: CGFloat) {
         // Size: input drives a target; the displayed radius follows it through a
         // critically damped spring, so growth/shrink switches never produce a kink.
         let active = secondsSinceLastInput() < 1.0
@@ -394,13 +588,14 @@ final class BlackHole: NSObject, MTKViewDelegate {
 
         // Position: weighted sum of sinusoids around the screen center. Amplitude
         // leaves room for the largest possible lens, so no clamping is ever needed.
+        motionTime += dt * Config.motionSpeed
         let margin = Config.horizonMax * Config.lensMultiplier + 24
-        let ax = max(0, screenSize.width  / 2 - margin)
-        let ay = max(0, screenSize.height / 2 - margin)
+        let ax = max(0, screenSize.width  / 2 - margin) * Config.roamRange
+        let ay = max(0, screenSize.height / 2 - margin) * Config.roamRange
         var sx: CGFloat = 0, sy: CGFloat = 0
         for i in 0..<3 {
-            sx += Config.weights[i] * sin(2 * .pi * t / Config.periodsX[i] + phases[i])
-            sy += Config.weights[i] * sin(2 * .pi * t / Config.periodsY[i] + phases[3 + i])
+            sx += Config.weights[i] * sin(2 * .pi * motionTime / Config.periodsX[i] + phases[i])
+            sy += Config.weights[i] * sin(2 * .pi * motionTime / Config.periodsY[i] + phases[3 + i])
         }
         pos = CGPoint(x: screenSize.width / 2 + ax * sx, y: screenSize.height / 2 + ay * sy)
 
@@ -426,7 +621,7 @@ final class BlackHole: NSObject, MTKViewDelegate {
 
         let elapsed = now - t0
         if elapsed >= duration { end(); return }
-        step(dt, t: CGFloat(elapsed))
+        step(dt)
 
         // Countdown in the middle of the horizon.
         let left = Int(ceil(duration - elapsed))
@@ -441,7 +636,7 @@ final class BlackHole: NSObject, MTKViewDelegate {
               let cmd = queue.makeCommandBuffer(),
               let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return }
 
-        startCaptureIfWanted()                       // knob may have been turned on mid-break
+        startCaptureIfWanted()                       // lens may have been turned on mid-break
         let tex = Config.lensEnabled ? source.texture : nil
         var u = Uniforms(
             center:     SIMD2(Float(pos.x * scale), Float(pos.y * scale)),
@@ -452,7 +647,10 @@ final class BlackHole: NSObject, MTKViewDelegate {
             flash:      Float(flash),
             horizonAlpha: Config.horizonAlpha,
             hasTexture: tex == nil ? 0 : 1,
-            lensStrength: Config.lensStrength
+            lensStrength: Config.lensStrength,
+            ring:       Config.ringBrightness,
+            twist:      Config.twist,
+            glow:       Config.glow
         )
         enc.setRenderPipelineState(pipeline)
         enc.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
@@ -510,6 +708,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var loginItem: NSMenuItem!
     private var lensItem: NSMenuItem!
     private var distortionItems: [NSMenuItem] = []
+    private var settingsWindow: NSWindow?
     private var timer: Timer?
     private var activeSeconds: TimeInterval = 0
     private var hole: BlackHole?
@@ -522,7 +721,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         static let savedAt       = "savedAt"
         static let breakEndsAt   = "breakEndsAt"
         static let loginOptOut   = "loginOptOut"
-        static let distortion    = "distortionLevel"
     }
 
     func applicationDidFinishLaunching(_ note: Notification) {
@@ -539,8 +737,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(withTitle: "Reset timer",     action: #selector(resetTimer), keyEquivalent: "")
         menu.addItem(.separator())
         let distortion = NSMenu()
-        for (i, name) in Config.distortionNames.enumerated() {
-            let item = distortion.addItem(withTitle: name, action: #selector(setDistortion(_:)), keyEquivalent: "")
+        for (i, preset) in Config.distortionPresets.enumerated() {
+            let item = distortion.addItem(withTitle: preset.name, action: #selector(setDistortion(_:)), keyEquivalent: "")
             item.tag = i
             distortionItems.append(item)
         }
@@ -549,6 +747,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         lensItem  = menu.addItem(withTitle: "", action: #selector(openScreenRecordingSettings), keyEquivalent: "")
         lensItem.isHidden = true
         loginItem = menu.addItem(withTitle: "Start at login", action: #selector(toggleLogin), keyEquivalent: "")
+        menu.addItem(withTitle: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit BreakTime", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         statusItem.menu = menu
@@ -568,10 +767,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: State
 
     private func restoreState() {
-        if defaults.object(forKey: Key.distortion) != nil {
-            Config.distortionLevel = min(max(defaults.integer(forKey: Key.distortion), 0),
-                                         Config.distortionNames.count - 1)
-        }
         if let saved = defaults.object(forKey: Key.savedAt) as? Date,
            Date().timeIntervalSince(saved) < Config.naturalBreak {
             activeSeconds = defaults.double(forKey: Key.activeSeconds)
@@ -609,6 +804,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refreshMenu()
     }
 
+    // MARK: Settings window
+
+    @objc private func openSettings() {
+        if settingsWindow == nil {
+            let hosting = NSHostingView(rootView: SettingsView())
+            let w = NSWindow(contentRect: NSRect(origin: .zero, size: hosting.fittingSize),
+                             styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            w.title = "BreakTime Settings"
+            w.contentView = hosting
+            w.isReleasedWhenClosed = false
+            w.center()
+            settingsWindow = w
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        settingsWindow?.makeKeyAndOrderFront(nil)
+    }
+
     // MARK: Tick
 
     private func tick() {
@@ -623,7 +835,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if idle >= Config.naturalBreak {
             activeSeconds = 0                       // you rested on your own
         } else if idle < Config.recentInputWindow {
-            activeSeconds += 1                      // used mouse/kb within the last minute
+            activeSeconds += 1                      // used mouse/kb within the window
         }
         if Int(activeSeconds) % 10 == 0 { saveState() }
         refreshMenu()
@@ -639,12 +851,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         dismissItem.isEnabled = hole != nil
         loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
-        for item in distortionItems { item.state = item.tag == Config.distortionLevel ? .on : .off }
+        let strength = Settings.shared.v.lensStrength
+        for item in distortionItems {
+            item.state = abs(Config.distortionPresets[item.tag].strength - strength) < 0.001 ? .on : .off
+        }
     }
 
     @objc private func setDistortion(_ sender: NSMenuItem) {
-        Config.distortionLevel = sender.tag
-        defaults.set(sender.tag, forKey: Key.distortion)
+        Settings.shared.v.lensStrength = Config.distortionPresets[sender.tag].strength
         if !Config.lensEnabled { lensItem.isHidden = true }
         refreshMenu()
     }
@@ -657,8 +871,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: Breaks
 
-    private func startBreak(duration: TimeInterval = Config.breakDuration) {
+    private func startBreak(duration: TimeInterval? = nil) {
         guard hole == nil else { return }
+        let duration = duration ?? Config.breakDuration
         defaults.set(Date().addingTimeInterval(duration), forKey: Key.breakEndsAt)
         hole = BlackHole(duration: duration) { [weak self] in
             guard let self else { return }
