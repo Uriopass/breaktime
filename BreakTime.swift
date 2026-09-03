@@ -38,6 +38,7 @@ struct Values: Codable, Equatable {
     // Motion
     var motionSpeed = 1.0
     var roamRange   = 1.0           // fraction of the available screen the path uses
+    var appearSeconds = 2.0         // cubic ease-in-out apparition
 
     init() {}
 
@@ -65,6 +66,7 @@ struct Values: Codable, Equatable {
         glow               = get(.glow, d.glow)
         motionSpeed        = get(.motionSpeed, d.motionSpeed)
         roamRange          = get(.roamRange, d.roamRange)
+        appearSeconds      = get(.appearSeconds, d.appearSeconds)
     }
 }
 
@@ -119,6 +121,8 @@ enum Config {
 
     static var motionSpeed: CGFloat { s.motionSpeed }
     static var roamRange: CGFloat   { s.roamRange }
+    static var appearSeconds: CGFloat { s.appearSeconds }
+    static let vanishSeconds: CGFloat = 0.5
 
     // Motion: position is a sum of sinusoids → C∞ and bounded by construction.
     // Periods in seconds; incommensurate so the path never repeats. Weights sum to 1.
@@ -213,6 +217,7 @@ struct SettingsView: View {
                 VStack(spacing: 6) {
                     Knob(title: "Speed", value: $s.v.motionSpeed, range: 0...5, step: 0.05, unit: "×")
                     Knob(title: "Roam range", value: $s.v.roamRange, range: 0...1, step: 0.01, unit: "")
+                    Knob(title: "Appear animation", value: $s.v.appearSeconds, range: 0...10, step: 0.1, unit: "s", decimals: 1)
                 }.padding(6)
             }
 
@@ -457,7 +462,16 @@ final class BlackHole: NSObject, MTKViewDelegate {
     private var lastFrame = CACurrentMediaTime()
     private var ended = false
 
-    private var lensRadius: CGFloat { horizon * Config.lensMultiplier }
+    // Apparition / collapse: everything visible is scaled by `presence` (0…1).
+    private var presence: CGFloat = 0
+    private var vanishStart: CFTimeInterval?
+    private var shownHorizon: CGFloat { horizon * presence }
+    private var lensRadius: CGFloat { shownHorizon * Config.lensMultiplier }
+
+    private static func easeInOutCubic(_ x: CGFloat) -> CGFloat {
+        x < 0.5 ? 4 * x * x * x : 1 - pow(-2 * x + 2, 3) / 2
+    }
+    private static func easeInCubic(_ x: CGFloat) -> CGFloat { x * x * x }
 
     init?(duration: TimeInterval, onEnd: @escaping () -> Void) {
         guard let device = MTLCreateSystemDefaultDevice(),
@@ -552,16 +566,22 @@ final class BlackHole: NSObject, MTKViewDelegate {
 
     private func contains(viewPoint p: CGPoint) -> Bool {
         // AppKit view coords are bottom-left; sim is top-left.
-        hypot(p.x - pos.x, (screenSize.height - p.y) - pos.y) <= horizon
+        hypot(p.x - pos.x, (screenSize.height - p.y) - pos.y) <= shownHorizon
     }
 
     private func clicked() {
+        guard vanishStart == nil else { return }
         clicks += 1
         flash = 1
-        if clicks >= Config.clicksToDestroy { end() }
+        if clicks >= Config.clicksToDestroy { vanish() }
     }
 
-    func dismiss() { end() }
+    func dismiss() { vanish() }
+
+    /// Start the collapse; `end()` runs when it finishes.
+    private func vanish() {
+        if vanishStart == nil { vanishStart = CACurrentMediaTime() }
+    }
 
     private func end() {
         guard !ended else { return }
@@ -605,7 +625,7 @@ final class BlackHole: NSObject, MTKViewDelegate {
         let mouse = NSEvent.mouseLocation
         let origin = window.screen?.frame.origin ?? .zero
         let local = CGPoint(x: mouse.x - origin.x, y: screenSize.height - (mouse.y - origin.y))
-        let over = hypot(local.x - pos.x, local.y - pos.y) <= horizon
+        let over = hypot(local.x - pos.x, local.y - pos.y) <= shownHorizon
         if window.ignoresMouseEvents == over { window.ignoresMouseEvents = !over }
     }
 
@@ -620,13 +640,25 @@ final class BlackHole: NSObject, MTKViewDelegate {
         lastFrame = now
 
         let elapsed = now - t0
-        if elapsed >= duration { end(); return }
+        if elapsed >= duration { vanish() }
+
+        // Presence: cubic ease-in-out apparition, cubic ease-in collapse.
+        let appear = Config.appearSeconds
+        var p: CGFloat = appear > 0 ? Self.easeInOutCubic(min(CGFloat(elapsed) / appear, 1)) : 1
+        if let vs = vanishStart {
+            let x = min(CGFloat(now - vs) / Config.vanishSeconds, 1)
+            p *= 1 - Self.easeInCubic(x)
+            if x >= 1 { end(); return }
+        }
+        presence = p
+
         step(dt)
 
         // Countdown in the middle of the horizon.
-        let left = Int(ceil(duration - elapsed))
+        let left = max(0, Int(ceil(duration - elapsed)))
         label.stringValue = String(format: "%d:%02d", left / 60, left % 60)
-        label.font = .monospacedDigitSystemFont(ofSize: horizon * 0.62, weight: .medium)
+        label.font = .monospacedDigitSystemFont(ofSize: max(1, shownHorizon * 0.62), weight: .medium)
+        label.alphaValue = presence
         label.sizeToFit()
         label.frame.origin = CGPoint(x: pos.x - label.frame.width / 2,
                                      y: (screenSize.height - pos.y) - label.frame.height / 2)
@@ -641,16 +673,16 @@ final class BlackHole: NSObject, MTKViewDelegate {
         var u = Uniforms(
             center:     SIMD2(Float(pos.x * scale), Float(pos.y * scale)),
             viewSize:   SIMD2(Float(view.drawableSize.width), Float(view.drawableSize.height)),
-            horizon:    Float(horizon * scale),
+            horizon:    Float(shownHorizon * scale),
             lensRadius: Float(lensRadius * scale),
             time:       Float(now - t0),
             flash:      Float(flash),
             horizonAlpha: Config.horizonAlpha,
             hasTexture: tex == nil ? 0 : 1,
-            lensStrength: Config.lensStrength,
-            ring:       Config.ringBrightness,
+            lensStrength: Config.lensStrength * Float(presence),
+            ring:       Config.ringBrightness * Float(presence),
             twist:      Config.twist,
-            glow:       Config.glow
+            glow:       Config.glow * Float(presence)
         )
         enc.setRenderPipelineState(pipeline)
         enc.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
