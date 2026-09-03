@@ -439,11 +439,58 @@ final class ScreenSource: NSObject, SCStreamOutput {
     }
 }
 
-// MARK: - Black hole overlay
+// MARK: - Break session (one black hole per display, shared timer and click count)
+
+final class BreakSession {
+    private var holes: [BlackHole] = []
+    private var live = 0
+    private var clicks = 0
+    private var finished = false
+    private let onEnd: () -> Void
+
+    init(duration: TimeInterval, onEnd: @escaping () -> Void) {
+        self.onEnd = onEnd
+        let screens = NSScreen.screens
+        for (i, screen) in screens.enumerated() {
+            let suffix = screens.count > 1 ? " (display \(i + 1))" : ""
+            guard let hole = BlackHole(duration: duration, screenshotSuffix: suffix,
+                                       onClick: { [weak self] in self?.clicked() },
+                                       onEnd:   { [weak self] in self?.holeEnded() }) else { continue }
+            holes.append(hole)
+            hole.show(on: screen)
+        }
+        live = holes.count
+        if live == 0 { finish() }
+    }
+
+    private func clicked() {
+        clicks += 1
+        if clicks >= Config.clicksToDestroy { dismiss() }
+    }
+
+    private func holeEnded() {
+        live -= 1
+        if live <= 0 { finish() }
+    }
+
+    private func finish() {
+        guard !finished else { return }
+        finished = true
+        onEnd()
+    }
+
+    func dismiss() { holes.forEach { $0.dismiss() } }
+    func saveScreenshots() { holes.forEach { $0.saveScreenshot() } }
+    var captureProblem: String? { holes.compactMap(\.captureProblem).first }
+}
+
+// MARK: - Black hole overlay (one display)
 
 final class BlackHole: NSObject, MTKViewDelegate {
+    private let onClick: () -> Void
     private let onEnd: () -> Void
     private let duration: TimeInterval
+    private let screenshotSuffix: String
 
     private var window: NSWindow!
     private var view: HoleView!
@@ -456,6 +503,7 @@ final class BlackHole: NSObject, MTKViewDelegate {
 
     // Simulation state — points, top-left origin, local to the screen.
     private var screenSize: CGSize = .zero
+    private var screenOrigin: CGPoint = .zero
     private var scale: CGFloat = 1
     private var pos = CGPoint.zero
     // Phases of 0 or π so the path starts exactly at the screen center.
@@ -466,7 +514,6 @@ final class BlackHole: NSObject, MTKViewDelegate {
     private var horizonVel: CGFloat = 0
     private var flash: CGFloat = 0
     private var label: NSTextField!
-    private var clicks = 0
     private var t0 = CACurrentMediaTime()
     private var lastFrame = CACurrentMediaTime()
     private var ended = false
@@ -482,10 +529,13 @@ final class BlackHole: NSObject, MTKViewDelegate {
     }
     private static func easeInCubic(_ x: CGFloat) -> CGFloat { x * x * x }
 
-    init?(duration: TimeInterval, onEnd: @escaping () -> Void) {
+    init?(duration: TimeInterval, screenshotSuffix: String = "",
+          onClick: @escaping () -> Void, onEnd: @escaping () -> Void) {
         guard let device = MTLCreateSystemDefaultDevice(),
               let queue = device.makeCommandQueue() else { return nil }
         self.duration = duration
+        self.screenshotSuffix = screenshotSuffix
+        self.onClick = onClick
         self.onEnd = onEnd
         self.device = device
         self.queue = queue
@@ -528,10 +578,10 @@ final class BlackHole: NSObject, MTKViewDelegate {
         source.start(displayID: displayID, pixelSize: pixelSize)
     }
 
-    func show() {
-        guard let screen = NSScreen.main else { onEnd(); return }
+    func show(on screen: NSScreen) {
         let frame = screen.frame
         screenSize = frame.size
+        screenOrigin = frame.origin
         scale = screen.backingScaleFactor
         pos = CGPoint(x: frame.width / 2, y: frame.height / 2)
 
@@ -582,9 +632,8 @@ final class BlackHole: NSObject, MTKViewDelegate {
 
     private func clicked() {
         guard vanishStart == nil else { return }
-        clicks += 1
         flash = 1
-        if clicks >= Config.clicksToDestroy { vanish() }
+        onClick()                                   // the session counts clicks across displays
     }
 
     func dismiss() { vanish() }
@@ -634,8 +683,7 @@ final class BlackHole: NSObject, MTKViewDelegate {
 
         // Clicks only land on the horizon; everything else passes through to the desktop.
         let mouse = NSEvent.mouseLocation
-        let origin = window.screen?.frame.origin ?? .zero
-        let local = CGPoint(x: mouse.x - origin.x, y: screenSize.height - (mouse.y - origin.y))
+        let local = CGPoint(x: mouse.x - screenOrigin.x, y: screenSize.height - (mouse.y - screenOrigin.y))
         let over = hypot(local.x - pos.x, local.y - pos.y) <= shownHorizon
         if window.ignoresMouseEvents == over { window.ignoresMouseEvents = !over }
     }
@@ -730,7 +778,7 @@ final class BlackHole: NSObject, MTKViewDelegate {
         guard let image = composite(desktop: tex) else { return }
 
         let fmt = DateFormatter(); fmt.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
-        let name = "BreakTime \(fmt.string(from: Date())).png"
+        let name = "BreakTime \(fmt.string(from: Date()))\(screenshotSuffix).png"
         let fm = FileManager.default
         let desktop = fm.urls(for: .desktopDirectory, in: .userDomainMask)[0]
         let fallback = fm.urls(for: .picturesDirectory, in: .userDomainMask)[0].appendingPathComponent("BreakTime")
@@ -862,7 +910,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var settingsWindow: NSWindow?
     private var timer: Timer?
     private var activeSeconds: TimeInterval = 0
-    private var hole: BlackHole?
+    private var hole: BreakSession?
 
     // Persisted so a relaunch (or a reboot) doesn't reset the hour — and so
     // killing the app mid-break just resumes the remaining break.
@@ -1028,7 +1076,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard hole == nil else { return }
         let duration = duration ?? Config.breakDuration
         defaults.set(Date().addingTimeInterval(duration), forKey: Key.breakEndsAt)
-        hole = BlackHole(duration: duration) { [weak self] in
+        hole = BreakSession(duration: duration) { [weak self] in
             guard let self else { return }
             self.hole = nil
             self.activeSeconds = 0
@@ -1036,14 +1084,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.saveState()
             self.refreshMenu()
         }
-        hole?.show()
         refreshMenu()
         if autoScreenshot {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in self?.hole?.saveScreenshot() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in self?.hole?.saveScreenshots() }
         }
     }
 
-    @objc private func screenshot()  { hole?.saveScreenshot() }
+    @objc private func screenshot()  { hole?.saveScreenshots() }
     @objc private func dismissHole() { hole?.dismiss() }
     @objc private func forceBreak()  { startBreak() }
     @objc private func resetTimer()  { activeSeconds = 0; saveState(); refreshMenu() }

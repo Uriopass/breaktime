@@ -12,6 +12,7 @@ A tiny macOS menu-bar app that forces you to take a break every hour — by drop
 - It **grows while you keep working** and shrinks when you stop. A countdown sits in the middle.
 - The break lasts **3 minutes** regardless of what you do — or click the horizon **5 times** to destroy it.
 - Everything outside the horizon clicks through to your apps as normal; it never steals keyboard focus.
+- Multiple displays get one black hole each, sharing the timer and the click count.
 - Idle for 3 minutes at any time and the work timer resets. Work time survives relaunches and reboots;
   killing the app mid-break just resumes the remaining break on relaunch.
 
