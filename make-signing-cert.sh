@@ -15,7 +15,10 @@ openssl req -x509 -newkey rsa:2048 -keyout key.pem -out cert.pem -days 3650 -nod
     -subj "/CN=BreakTime Local" \
     -addext "extendedKeyUsage=codeSigning" -addext "keyUsage=digitalSignature"
 
-openssl pkcs12 -export -inkey key.pem -in cert.pem -out bt.p12 -passout pass:breaktime -name "BreakTime Local"
+# OpenSSL 3 defaults to AES/SHA-256 PKCS#12, which macOS `security import` can't read
+# ("MAC verification failed"). Force the legacy algorithms it understands.
+openssl pkcs12 -export -inkey key.pem -in cert.pem -out bt.p12 -passout pass:breaktime -name "BreakTime Local" \
+    -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1
 
 security import bt.p12 -k ~/Library/Keychains/login.keychain-db -P breaktime \
     -T /usr/bin/codesign -T /usr/bin/security

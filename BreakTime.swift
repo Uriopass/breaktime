@@ -23,16 +23,16 @@ enum Config {
     // Black hole size (event-horizon radius, in points)
     static let horizonStart: CGFloat = 24
     static let horizonMin:   CGFloat = 16
-    static let horizonMax:   CGFloat = 64
-    static var growPerSecond:   CGFloat = 2.0          // while you keep using input
-    static var shrinkPerSecond: CGFloat = 3.0          // while you rest
+    static let horizonMax:   CGFloat = 88
+    static var growPerSecond:   CGFloat = 0.7          // while you keep using input (~90 s of use to max out)
+    static var shrinkPerSecond: CGFloat = 3.0          // while you rest (recovers much faster)
     static let radiusSpring: CGFloat = 4.0             // rad/s — eases size changes (critically damped)
-    static let lensMultiplier: CGFloat = 4.6           // lens radius = horizon × this
+    static let lensMultiplier: CGFloat = 4.2           // lens radius = horizon × this
     static let horizonAlpha: Float = 0.88              // slightly see-through
 
     // Distortion knob (status-bar menu). Level 0 = off: no screen capture at all.
     static let distortionNames = ["Off", "Subtle", "Medium", "Strong"]
-    static let distortionStrengths: [Float] = [0, 0.6, 0.9, 1.4]   // Einstein radius / horizon
+    static let distortionStrengths: [Float] = [0, 0.9, 1.4, 1.9]   // Einstein radius / horizon
     static var distortionLevel = 2
     static var lensEnabled: Bool { distortionLevel > 0 }
     static var lensStrength: Float { distortionStrengths[distortionLevel] }
@@ -46,7 +46,7 @@ enum Config {
     static func enableTestMode() {
         workDuration    = 10
         breakDuration   = 25
-        growPerSecond   = 6
+        growPerSecond   = 4
         shrinkPerSecond = 8
     }
 }
