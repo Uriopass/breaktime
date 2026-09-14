@@ -11,6 +11,7 @@ A tiny macOS menu-bar app that forces you to take a break every hour — by drop
   Metal shader (Schwarzschild thin-lens deflection, photon ring, a slow frame-drag twist).
 - It **grows while you keep working** and shrinks when you stop. A countdown sits in the middle.
 - The break lasts **3 minutes** regardless of what you do — or click the horizon **5 times** to destroy it.
+- Drag the horizon to move the black hole out of the way; it keeps drifting from wherever you drop it.
 - Everything outside the horizon clicks through to your apps as normal; it never steals keyboard focus.
 - Multiple displays get one black hole each, sharing the timer and the click count.
 - Idle for 3 minutes at any time and the work timer resets. Work time survives relaunches and reboots;
@@ -49,8 +50,10 @@ on every build. If you plan to hack on it, create a local signing certificate on
 | Dismiss black hole | End the current break |
 | Force break now | Start a break immediately |
 | Reset timer | Zero the work counter |
+| Disable for | Pause BreakTime for 1 / 3 / 6 / 12 / 24 hours; the menu bar shows `off 3h` and **Enable now** cancels early |
 | Distortion | Off / Subtle / Medium / Strong — applies live |
 | Start at login | Toggle the login item |
+| Show ping in menu bar | Off by default. Pings 8.8.8.8 every 5 s and shows the latency next to the timer, with a green / yellow / red dot (< 50 ms / < 150 ms / worse or down) |
 
 ## Settings
 

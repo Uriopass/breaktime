@@ -506,6 +506,8 @@ final class BlackHole: NSObject, MTKViewDelegate {
     private var screenOrigin: CGPoint = .zero
     private var scale: CGFloat = 1
     private var pos = CGPoint.zero
+    private var dragOffset = CGPoint.zero               // user displacement on top of the roaming path
+    private var dragging = false
     // Phases of 0 or π so the path starts exactly at the screen center.
     private let phases: [CGFloat] = (0..<6).map { _ in Bool.random() ? 0 : .pi }
     private var motionTime: CGFloat = 0                 // advances at `motionSpeed` × real time
@@ -602,6 +604,13 @@ final class BlackHole: NSObject, MTKViewDelegate {
         view.delegate = self
         view.isInsideHorizon = { [weak self] p in self?.contains(viewPoint: p) ?? false }
         view.onClick = { [weak self] in self?.clicked() }
+        view.onDrag = { [weak self] dx, dy in
+            guard let self else { return }
+            self.dragging = true
+            self.dragOffset.x += dx
+            self.dragOffset.y += dy                 // NSEvent deltas are already top-down
+        }
+        view.onDragEnd = { [weak self] in self?.dragging = false }
 
         label = NSTextField(labelWithString: "")
         label.alignment = .center
@@ -677,14 +686,19 @@ final class BlackHole: NSObject, MTKViewDelegate {
             sx += Config.weights[i] * sin(2 * .pi * motionTime / Config.periodsX[i] + phases[i])
             sy += Config.weights[i] * sin(2 * .pi * motionTime / Config.periodsY[i] + phases[3 + i])
         }
-        pos = CGPoint(x: screenSize.width / 2 + ax * sx, y: screenSize.height / 2 + ay * sy)
+        let base = CGPoint(x: screenSize.width / 2 + ax * sx, y: screenSize.height / 2 + ay * sy)
+        // Dragged offset rides on top of the path; keep the horizon on screen.
+        let r = shownHorizon
+        pos = CGPoint(x: min(max(base.x + dragOffset.x, r), screenSize.width - r),
+                      y: min(max(base.y + dragOffset.y, r), screenSize.height - r))
+        dragOffset = CGPoint(x: pos.x - base.x, y: pos.y - base.y)
 
         flash = max(0, flash - dt * 5)
 
         // Clicks only land on the horizon; everything else passes through to the desktop.
         let mouse = NSEvent.mouseLocation
         let local = CGPoint(x: mouse.x - screenOrigin.x, y: screenSize.height - (mouse.y - screenOrigin.y))
-        let over = hypot(local.x - pos.x, local.y - pos.y) <= shownHorizon
+        let over = dragging || hypot(local.x - pos.x, local.y - pos.y) <= shownHorizon
         if window.ignoresMouseEvents == over { window.ignoresMouseEvents = !over }
     }
 
@@ -858,16 +872,28 @@ final class BlackHole: NSObject, MTKViewDelegate {
     }
 }
 
-/// Metal view that only claims clicks inside the event horizon.
+/// Metal view that only claims clicks inside the event horizon. A press that barely moves
+/// is a click; anything longer drags the hole around.
 final class HoleView: MTKView {
     var isInsideHorizon: ((CGPoint) -> Bool)?
     var onClick: (() -> Void)?
+    var onDrag: ((CGFloat, CGFloat) -> Void)?
+    var onDragEnd: (() -> Void)?
+    private var travelled: CGFloat = 0
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? {
         (isInsideHorizon?(point) ?? false) ? self : nil
     }
-    override func mouseDown(with event: NSEvent) { onClick?() }
+    override func mouseDown(with event: NSEvent) { travelled = 0 }
+    override func mouseDragged(with event: NSEvent) {
+        travelled += abs(event.deltaX) + abs(event.deltaY)
+        onDrag?(event.deltaX, event.deltaY)
+    }
+    override func mouseUp(with event: NSEvent) {
+        onDragEnd?()
+        if travelled < 4 { onClick?() }
+    }
 }
 
 // MARK: - Status-bar glyph
@@ -894,6 +920,70 @@ func makeStatusGlyph() -> NSImage {
     return img
 }
 
+// MARK: - Ping
+
+/// Samples the round-trip time to 8.8.8.8 every few seconds via /sbin/ping (no raw sockets needed).
+final class Pinger {
+    private(set) var latencyMs: Double?          // nil = down, or not measured yet
+    var onUpdate: (() -> Void)?
+    private var timer: Timer?
+    private var inFlight = false
+
+    func start(interval: TimeInterval = 5) {
+        guard timer == nil else { return }
+        timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in self?.sample() }
+        sample()
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        latencyMs = nil
+    }
+
+    var isRunning: Bool { timer != nil }
+
+    private func sample() {
+        guard !inFlight else { return }
+        inFlight = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let ms = Pinger.ping()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.inFlight = false
+                self.latencyMs = ms
+                self.onUpdate?()
+            }
+        }
+    }
+
+    private static func ping() -> Double? {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/sbin/ping")
+        proc.arguments = ["-c", "1", "-t", "1", "8.8.8.8"]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        guard (try? proc.run()) != nil else { return nil }
+        let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        proc.waitUntilExit()
+        guard let r = out.range(of: #"time=([0-9.]+) ms"#, options: .regularExpression) else { return nil }
+        return Double(out[r].dropFirst(5).dropLast(3))
+    }
+
+    var color: NSColor {
+        guard let ms = latencyMs else { return .systemRed }
+        if ms < 50 { return .systemGreen }
+        if ms < 150 { return .systemYellow }
+        return .systemRed
+    }
+
+    var label: String {
+        guard let ms = latencyMs else { return "down" }
+        return "\(Int(ms))ms"
+    }
+}
+
 // MARK: - App
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -907,7 +997,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var loginItem: NSMenuItem!
     private var lensItem: NSMenuItem!
     private var distortionItems: [NSMenuItem] = []
+    private var enableItem: NSMenuItem!
+    private var pingItem: NSMenuItem!
     private var settingsWindow: NSWindow?
+    private let pinger = Pinger()
+    private var disabledUntil: Date?
     private var timer: Timer?
     private var activeSeconds: TimeInterval = 0
     private var hole: BreakSession?
@@ -920,7 +1014,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         static let savedAt       = "savedAt"
         static let breakEndsAt   = "breakEndsAt"
         static let loginOptOut   = "loginOptOut"
+        static let disabledUntil = "disabledUntil"
+        static let showPing      = "showPing"
     }
+    private static let disableHours = [1, 3, 6, 12, 24]
 
     func applicationDidFinishLaunching(_ note: Notification) {
         restoreState()
@@ -936,6 +1033,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(withTitle: "Force break now", action: #selector(forceBreak), keyEquivalent: "")
         menu.addItem(withTitle: "Reset timer",     action: #selector(resetTimer), keyEquivalent: "")
         menu.addItem(.separator())
+        let disable = NSMenu()
+        for h in AppDelegate.disableHours {
+            let item = disable.addItem(withTitle: "\(h) hour\(h == 1 ? "" : "s")", action: #selector(disableFor(_:)), keyEquivalent: "")
+            item.tag = h
+        }
+        menu.addItem(withTitle: "Disable for", action: nil, keyEquivalent: "").submenu = disable
+        enableItem = menu.addItem(withTitle: "Enable now", action: #selector(enableNow), keyEquivalent: "")
+        menu.addItem(.separator())
         let distortion = NSMenu()
         for (i, preset) in Config.distortionPresets.enumerated() {
             let item = distortion.addItem(withTitle: preset.name, action: #selector(setDistortion(_:)), keyEquivalent: "")
@@ -947,6 +1052,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         lensItem  = menu.addItem(withTitle: "", action: #selector(openScreenRecordingSettings), keyEquivalent: "")
         lensItem.isHidden = true
         loginItem = menu.addItem(withTitle: "Start at login", action: #selector(toggleLogin), keyEquivalent: "")
+        pingItem  = menu.addItem(withTitle: "Show ping in menu bar", action: #selector(togglePing), keyEquivalent: "")
         menu.addItem(withTitle: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit BreakTime", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -954,6 +1060,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refreshMenu()
 
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
+        pinger.onUpdate = { [weak self] in self?.refreshMenu() }
+        if defaults.bool(forKey: Key.showPing) { pinger.start() }
 
         if let ends = defaults.object(forKey: Key.breakEndsAt) as? Date, ends > Date() {
             startBreak(duration: ends.timeIntervalSinceNow)      // resume an escaped break
@@ -967,6 +1075,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: State
 
     private func restoreState() {
+        if let until = defaults.object(forKey: Key.disabledUntil) as? Date, until > Date() { disabledUntil = until }
         if let saved = defaults.object(forKey: Key.savedAt) as? Date,
            Date().timeIntervalSince(saved) < Config.naturalBreak {
             activeSeconds = defaults.double(forKey: Key.activeSeconds)
@@ -1031,6 +1140,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return
         }
+        if let until = disabledUntil, until > Date() {
+            activeSeconds = 0
+            refreshMenu()
+            return
+        }
+        if disabledUntil != nil { setDisabledUntil(nil) }
         let idle = secondsSinceLastInput()
         if idle >= Config.naturalBreak {
             activeSeconds = 0                       // you rested on your own
@@ -1043,12 +1158,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func refreshMenu() {
+        let status: String
         if hole != nil {
-            statusItem.button?.title = " break"
+            status = "break"
+        } else if let until = disabledUntil {
+            status = "off " + AppDelegate.shortDuration(until.timeIntervalSinceNow)
         } else {
-            let left = max(0, Config.workDuration - activeSeconds)
-            statusItem.button?.title = " \(Int(ceil(left / 60)))m"
+            status = "\(Int(ceil(max(0, Config.workDuration - activeSeconds) / 60)))m"
         }
+        let font = NSFont.menuBarFont(ofSize: 0)
+        let title = NSMutableAttributedString(string: " \(status)", attributes: [.font: font])
+        if pinger.isRunning {
+            title.append(NSAttributedString(string: "  ●", attributes: [.font: font, .foregroundColor: pinger.color]))
+            title.append(NSAttributedString(string: " \(pinger.label)", attributes: [.font: font]))
+        }
+        statusItem.button?.attributedTitle = title
+        enableItem.isHidden = disabledUntil == nil
+        pingItem.state = pinger.isRunning ? .on : .off
         dismissItem.isEnabled = hole != nil
         screenshotItem.isEnabled = hole != nil
         loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
@@ -1094,6 +1220,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func dismissHole() { hole?.dismiss() }
     @objc private func forceBreak()  { startBreak() }
     @objc private func resetTimer()  { activeSeconds = 0; saveState(); refreshMenu() }
+
+    // MARK: Disable
+
+    @objc private func disableFor(_ sender: NSMenuItem) {
+        setDisabledUntil(Date().addingTimeInterval(TimeInterval(sender.tag) * 3600))
+        activeSeconds = 0
+        saveState()
+        refreshMenu()
+    }
+
+    @objc private func enableNow() { setDisabledUntil(nil); refreshMenu() }
+
+    @objc private func togglePing() {
+        if pinger.isRunning { pinger.stop() } else { pinger.start() }
+        defaults.set(pinger.isRunning, forKey: Key.showPing)
+        refreshMenu()
+    }
+
+    private func setDisabledUntil(_ date: Date?) {
+        disabledUntil = date
+        if let date { defaults.set(date, forKey: Key.disabledUntil) } else { defaults.removeObject(forKey: Key.disabledUntil) }
+    }
+
+    private static func shortDuration(_ s: TimeInterval) -> String {
+        let m = Int(ceil(s / 60))
+        return m >= 60 ? "\(Int(ceil(Double(m) / 60)))h" : "\(m)m"
+    }
 }
 
 let test = CommandLine.arguments.contains("--test")
