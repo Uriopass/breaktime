@@ -235,15 +235,16 @@ struct SettingsView: View {
 
 // MARK: - Idle detection (no permissions needed)
 
-/// Seconds since the last *hardware* keyboard/mouse event. `.hidSystemState` reflects
-/// physical input devices only, so power assertions (`caffeinate -u`) and events that
-/// apps post into the session don't count as you being at the keyboard.
-func secondsSinceLastInput() -> TimeInterval {
-    let types: [CGEventType] = [
-        .keyDown, .flagsChanged, .mouseMoved, .scrollWheel,
+/// Seconds since the last keyboard/mouse event in the HID system state. Power assertions
+/// (`caffeinate -u`) don't count, but events posted through the HID tap do: keep-awake tools
+/// like Caffeine fake `mouseMoved`, so the timer excludes it and watches the cursor instead.
+func secondsSinceLastInput(includingMouseMoves: Bool = true) -> TimeInterval {
+    var types: [CGEventType] = [
+        .keyDown, .flagsChanged, .scrollWheel,
         .leftMouseDown, .rightMouseDown, .otherMouseDown,
         .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
     ]
+    if includingMouseMoves { types.append(.mouseMoved) }
     return types
         .map { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) }
         .min() ?? 0
@@ -1005,6 +1006,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var timer: Timer?
     private var activeSeconds: TimeInterval = 0
     private var hole: BreakSession?
+    private static let tickInterval: TimeInterval = 30
+    private var lastTick = Date()
+    private var lastInputAt = Date()
+    private var mouseAt = NSEvent.mouseLocation
+    private var mouseMovedAt = Date()
 
     // Persisted so a relaunch (or a reboot) doesn't reset the hour — and so
     // killing the app mid-break just resumes the remaining break.
@@ -1059,7 +1065,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.menu = menu
         refreshMenu()
 
-        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
+        timer = Timer.scheduledTimer(withTimeInterval: AppDelegate.tickInterval, repeats: true) { [weak self] _ in self?.tick() }
+        timer?.tolerance = 5
         pinger.onUpdate = { [weak self] in self?.refreshMenu() }
         if defaults.bool(forKey: Key.showPing) { pinger.start() }
 
@@ -1132,7 +1139,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: Tick
 
+    /// Real input only: the HID counter for keys/clicks/scroll, cursor displacement for the mouse.
+    private func secondsSinceRealInput(now: Date) -> TimeInterval {
+        let p = NSEvent.mouseLocation
+        if p != mouseAt { mouseAt = p; mouseMovedAt = now }
+        return min(secondsSinceLastInput(includingMouseMoves: false), now.timeIntervalSince(mouseMovedAt))
+    }
+
     private func tick() {
+        let now = Date()
+        let dt = min(now.timeIntervalSince(lastTick), AppDelegate.tickInterval)
+        lastTick = now
         if let hole {
             if let problem = hole.captureProblem {
                 lensItem.title = problem
@@ -1140,19 +1157,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return
         }
-        if let until = disabledUntil, until > Date() {
+        if let until = disabledUntil, until > now {
             activeSeconds = 0
             refreshMenu()
             return
         }
         if disabledUntil != nil { setDisabledUntil(nil) }
-        let idle = secondsSinceLastInput()
-        if idle >= Config.naturalBreak {
+        let idle = secondsSinceRealInput(now: now)
+        let inputAt = now.addingTimeInterval(-idle)
+        // The wall-clock gap between consecutive inputs also counts rest spent asleep, when no tick fires.
+        let rested = max(idle, inputAt.timeIntervalSince(lastInputAt))
+        lastInputAt = max(lastInputAt, inputAt)
+        if rested >= Config.naturalBreak {
             activeSeconds = 0                       // you rested on your own
         } else if idle < Config.recentInputWindow {
-            activeSeconds += 1                      // used mouse/kb within the window
+            activeSeconds += dt                     // used mouse/kb within the window
         }
-        if Int(activeSeconds) % 10 == 0 { saveState() }
+        saveState()
         refreshMenu()
         if activeSeconds >= Config.workDuration { startBreak() }
     }

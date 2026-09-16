@@ -72,7 +72,10 @@ break at launch, and doesn't save settings changes.
 
 ## How it works
 
-- **Idle detection** — `CGEventSource.secondsSinceLastEventType` with `.hidSystemState`; no accessibility permission needed.
+- **Idle detection** — `CGEventSource.secondsSinceLastEventType` with `.hidSystemState` for keys, clicks and
+  scrolls, plus cursor displacement for the mouse (keep-awake tools like Caffeine post fake `mouseMoved`
+  events that never move the cursor); no accessibility permission needed. The timer polls every 30 s and
+  compares wall-clock timestamps of consecutive inputs, so rest spent with the lid closed still counts.
 - **Capture** — ScreenCaptureKit streams the display (this app's own windows excluded) straight into a Metal texture.
 - **Rendering** — a full-screen transparent overlay window at screen-saver level with an `MTKView`; one fragment
   shader does the lensing. Only pixels inside the lens are drawn, so the rest of the window is invisible.
