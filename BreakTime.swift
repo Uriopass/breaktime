@@ -526,6 +526,9 @@ final class BlackHole: NSObject, MTKViewDelegate {
     private var vanishStart: CFTimeInterval?
     private var shownHorizon: CGFloat { horizon * presence }
     private var lensRadius: CGFloat { shownHorizon * Config.lensMultiplier }
+    // Quarter-point steps: AppKit caches every distinct font size forever, so a size that
+    // tracks the animation exactly leaks a font per frame and slows every later lookup.
+    private var countdownFontSize: CGFloat { max(1, (shownHorizon * 0.62 * 4).rounded() / 4) }
 
     private static func easeInOutCubic(_ x: CGFloat) -> CGFloat {
         x < 0.5 ? 4 * x * x * x : 1 - pow(-2 * x + 2, 3) / 2
@@ -731,7 +734,10 @@ final class BlackHole: NSObject, MTKViewDelegate {
         // Countdown in the middle of the horizon.
         let left = max(0, Int(ceil(duration - elapsed)))
         label.stringValue = String(format: "%d:%02d", left / 60, left % 60)
-        label.font = .monospacedDigitSystemFont(ofSize: max(1, shownHorizon * 0.62), weight: .medium)
+        let fontSize = countdownFontSize
+        if label.font?.pointSize != fontSize {
+            label.font = .monospacedDigitSystemFont(ofSize: fontSize, weight: .medium)
+        }
         label.alphaValue = presence
         label.sizeToFit()
         label.frame.origin = CGPoint(x: pos.x - label.frame.width / 2,
@@ -861,7 +867,7 @@ final class BlackHole: NSObject, MTKViewDelegate {
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
         let text = NSAttributedString(string: label.stringValue, attributes: [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: max(1, shownHorizon * 0.62 * scale), weight: .medium),
+            .font: NSFont.monospacedDigitSystemFont(ofSize: countdownFontSize * scale, weight: .medium),
             .foregroundColor: NSColor.white.withAlphaComponent(0.92 * presence),
         ])
         let size = text.size()
