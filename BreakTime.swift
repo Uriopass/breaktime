@@ -591,7 +591,13 @@ final class BlackHole: NSObject, MTKViewDelegate {
         scale = screen.backingScaleFactor
         pos = CGPoint(x: frame.width / 2, y: frame.height / 2)
 
-        window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+        // A non-activating panel: clicking the horizon must not make BreakTime the active app.
+        // With a plain NSWindow the first click activated it, stealing focus from the app in use.
+        let panel = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
+                            backing: .buffered, defer: false)
+        panel.hidesOnDeactivate = false         // we are never active; stay up anyway
+        panel.becomesKeyOnlyIfNeeded = true
+        window = panel
         window.level = .screenSaver
         window.isOpaque = false
         window.backgroundColor = .clear
@@ -993,7 +999,7 @@ final class Pinger {
 
 // MARK: - App
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var startWithBreak = false
 
     var autoScreenshot = false                 // --shot: save one 15 s after the break starts
@@ -1017,6 +1023,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastInputAt = Date()
     private var mouseAt = NSEvent.mouseLocation
     private var mouseMovedAt = Date()
+    private let launchedAt = Date()
+    /// See `relaunchIfStale`.
+    private static let relaunchAfter: TimeInterval = 24 * 3600
 
     // Persisted so a relaunch (or a reboot) doesn't reset the hour — and so
     // killing the app mid-break just resumes the remaining break.
@@ -1068,6 +1077,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(withTitle: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit BreakTime", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        menu.delegate = self
         statusItem.menu = menu
         refreshMenu()
 
@@ -1166,6 +1176,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let until = disabledUntil, until > now {
             activeSeconds = 0
             refreshMenu()
+            relaunchIfStale(idle: secondsSinceRealInput(now: now))
             return
         }
         if disabledUntil != nil { setDisabledUntil(nil) }
@@ -1181,7 +1192,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         saveState()
         refreshMenu()
-        if activeSeconds >= Config.workDuration { startBreak() }
+        if activeSeconds >= Config.workDuration { startBreak() } else { relaunchIfStale(idle: idle) }
+    }
+
+    /// Once a day, while you are away, start a fresh copy and quit this one.
+    ///
+    /// macOS (26) leaks a Core Animation context into every menu-bar app about a dozen times
+    /// a day, and after that each UI update in the process is sent to all of them. A copy that
+    /// had been up for 58 days held 760 and spent 10–25% of a core whenever the pointer moved,
+    /// against 0.1% for a fresh one. Nothing is lost: the timer, the disable period and the
+    /// settings are all persisted, and by the time this runs the work timer is already at zero.
+    private func relaunchIfStale(idle: TimeInterval) {
+        let bundle = Bundle.main.bundleURL
+        guard hole == nil, !Settings.shared.transient, settingsWindow?.isVisible != true,
+              Date().timeIntervalSince(launchedAt) >= AppDelegate.relaunchAfter,
+              idle >= Config.naturalBreak,
+              bundle.pathExtension == "app" else { return }
+        let relaunch = Process()
+        relaunch.executableURL = URL(fileURLWithPath: "/bin/sh")
+        // $0 = bundle path, $1 = our pid: wait for this copy to exit, then open a new one.
+        relaunch.arguments = ["-c", #"while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; exec /usr/bin/open -n "$0""#,
+                              bundle.path, String(getpid())]
+        guard (try? relaunch.run()) != nil else { return }
+        NSLog("BreakTime: up for more than a day — relaunching to shed leaked window-server state")
+        NSApp.terminate(nil)
+    }
+
+    /// The login-item state costs a synchronous XPC round trip; only ask when the menu opens.
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
     }
 
     private func refreshMenu() {
@@ -1199,12 +1238,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             title.append(NSAttributedString(string: "  ●", attributes: [.font: font, .foregroundColor: pinger.color]))
             title.append(NSAttributedString(string: " \(pinger.label)", attributes: [.font: font]))
         }
-        statusItem.button?.attributedTitle = title
+        // Runs on every ping sample: only touch the status item when the text really changed.
+        if statusItem.button?.attributedTitle != title { statusItem.button?.attributedTitle = title }
         enableItem.isHidden = disabledUntil == nil
         pingItem.state = pinger.isRunning ? .on : .off
         dismissItem.isEnabled = hole != nil
         screenshotItem.isEnabled = hole != nil
-        loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
         let strength = Settings.shared.v.lensStrength
         for item in distortionItems {
             item.state = abs(Config.distortionPresets[item.tag].strength - strength) < 0.001 ? .on : .off

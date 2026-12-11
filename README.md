@@ -16,6 +16,8 @@ A tiny macOS menu-bar app that forces you to take a break every hour — by drop
 - Multiple displays get one black hole each, sharing the timer and the click count.
 - Idle for 3 minutes at any time and the work timer resets. Work time survives relaunches and reboots;
   killing the app mid-break just resumes the remaining break on relaunch.
+- Once a day, while you are away, it quietly relaunches itself: macOS leaks window-server state into
+  long-running menu-bar apps, and a copy left up for weeks ends up burning CPU on every mouse move.
 
 ## Install
 
